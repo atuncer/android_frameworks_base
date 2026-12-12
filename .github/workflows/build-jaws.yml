@@ -1,0 +1,103 @@
+name: Build jaws ARM32 Android runtime
+on:
+  push:
+    branches: [jaws-arm32-build]
+    paths: ['.github/workflows/build-jaws.yml', 'core/jni/android_util_AssetManager.cpp']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  libandroid-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      NIGHTLY: https://mirrorbits.lineageos.org/full/jaws/20261210
+      FRAMEWORK_BASE: 2b6dce09677a79238196ffb0dbb7d1ccd8243abe
+      JAWS_OTA: lineage-24.0-20261210-nightly-jaws-signed.zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /core/jni/android_util_AssetManager.cpp
+
+      - name: Prepare the hosted Linux builder
+        run: |
+          df -h .
+          free -h
+          # Remove unused SDKs from this job's disposable GitHub VM.
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends repo git-lfs bc bison build-essential ccache flex gawk gcc-multilib g++-multilib gperf imagemagick lib32readline-dev lib32z1-dev libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2-utils lzop pngcrush python3-protobuf rsync schedtool squashfs-tools xsltproc zip zstd
+          git config --global user.name 'jaws build'
+          git config --global user.email 'build@localhost'
+          git config --global protocol.version 2
+          mkdir -p "$RUNNER_TEMP/android" "$RUNNER_TEMP/manifest"
+          df -h .
+
+      - name: Initialize the exact nightly source revisions
+        working-directory: ${{ runner.temp }}/manifest
+        run: |
+          curl --fail --location --retry 3 "$NIGHTLY/build-manifest.xml" -o nightly.xml
+          echo '74be043109a3490ce8d5d9d0be310f2831da6fc6380462794d836f47b3feca3f  nightly.xml' | sha256sum -c -
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          tree = ET.parse("nightly.xml")
+          tree.find("remote[@name='github']").set("fetch", "https://github.com/")
+          tree.write("default.xml", encoding="utf-8", xml_declaration=True)
+          PY
+          git init -q -b main
+          git add default.xml
+          git commit -qm 'Use the official pinned jaws manifest'
+          cd "$RUNNER_TEMP/android"
+          repo init -u "file://$RUNNER_TEMP/manifest" -b main --depth=1 --partial-clone --clone-filter=blob:none --no-clone-bundle
+
+      - name: Sync shallow platform sources
+        working-directory: ${{ runner.temp }}/android
+        run: |
+          repo sync -c -j4 --fail-fast --no-tags --no-clone-bundle
+
+      - name: Extract matching device build inputs
+        working-directory: ${{ runner.temp }}/android/device/xiaomi/jaws
+        run: |
+          curl --fail --location --retry 3 "$NIGHTLY/$JAWS_OTA" -o "$RUNNER_TEMP/$JAWS_OTA"
+          echo "73581d5ca81a1f95c13a6180d86c339bf45d3389b7efa7cd57faff1d61daea16  $RUNNER_TEMP/$JAWS_OTA" | sha256sum -c -
+          ./extract-files.py "$RUNNER_TEMP/$JAWS_OTA"
+
+      - name: Compile libandroid_runtime for jaws
+        working-directory: ${{ runner.temp }}/android
+        run: |
+          set -eo pipefail
+          src=core/jni/android_util_AssetManager.cpp
+          test "$(git -C frameworks/base rev-parse HEAD)" = "$FRAMEWORK_BASE"
+          echo "e7871a8955a7d273416e50d82d1e63e76e95f36bb73cd2fdf7e34def0cfe1e8b  frameworks/base/$src" | sha256sum -c -
+          echo "7ce73f8d9564c3a754b83bdf0d7fe718d9826c46dcc50be1bed16792b2643bdd  $GITHUB_WORKSPACE/$src" | sha256sum -c -
+          cp "$GITHUB_WORKSPACE/$src" "frameworks/base/$src"
+          source build/envsetup.sh
+          breakfast jaws
+          test "$(get_build_var TARGET_DEVICE)" = jaws
+          test "$(get_build_var TARGET_ARCH)" = arm
+          m -j2 libandroid_runtime
+          lib="$(get_build_var PRODUCT_OUT)/system/lib/libandroid_runtime.so"
+          readelf -h "$lib" | tee "$RUNNER_TEMP/elf-header.txt"
+          grep -Eq 'Class:[[:space:]]+ELF32' "$RUNNER_TEMP/elf-header.txt"
+          grep -Eq 'Machine:[[:space:]]+ARM$' "$RUNNER_TEMP/elf-header.txt"
+          install -m 644 "$lib" "$RUNNER_TEMP/libandroid_runtime.so"
+          cd "$RUNNER_TEMP"
+          sha256sum libandroid_runtime.so > libandroid_runtime.sha256
+
+      - name: Upload compiled ARM32 library
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: jaws-arm32-libandroid-runtime
+          path: |
+            ${{ runner.temp }}/libandroid_runtime.so
+            ${{ runner.temp }}/libandroid_runtime.sha256
+            ${{ runner.temp }}/elf-header.txt
+          if-no-files-found: error
+
+      - name: Record runner capacity
+        if: always()
+        run: df -h . >> "$GITHUB_STEP_SUMMARY"
