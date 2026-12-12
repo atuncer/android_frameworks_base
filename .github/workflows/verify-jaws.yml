@@ -1,0 +1,44 @@
+name: Verify jaws framework patch
+on:
+  push:
+    branches: [jaws-xml-reader-test]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /core/jni/android_util_AssetManager.cpp
+      - name: Verify the exact source change and export its patch
+        shell: bash
+        env:
+          BASE: 2b6dce09677a79238196ffb0dbb7d1ccd8243abe
+          FILE: core/jni/android_util_AssetManager.cpp
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$BASE" HEAD
+          test "$(git diff --name-only "$BASE" HEAD -- . ':(exclude).github/workflows/verify-jaws.yml')" = "$FILE"
+          echo "7ce73f8d9564c3a754b83bdf0d7fe718d9826c46dcc50be1bed16792b2643bdd  $FILE" | sha256sum -c -
+          git diff --check "$BASE" HEAD -- "$FILE"
+          git diff "$BASE" HEAD -- "$FILE" > "$RUNNER_TEMP/jaws-xml-reader.patch"
+          mkdir -p "$RUNNER_TEMP/baseline/core/jni"
+          git show "$BASE:$FILE" > "$RUNNER_TEMP/baseline/$FILE"
+          cd "$RUNNER_TEMP/baseline"
+          echo "e7871a8955a7d273416e50d82d1e63e76e95f36bb73cd2fdf7e34def0cfe1e8b  $FILE" | sha256sum -c -
+          git apply --check "$RUNNER_TEMP/jaws-xml-reader.patch"
+          git apply "$RUNNER_TEMP/jaws-xml-reader.patch"
+          cmp "$FILE" "$GITHUB_WORKSPACE/$FILE"
+      - name: Upload verified source patch
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: jaws-xml-reader-source-patch
+          path: ${{ runner.temp }}/jaws-xml-reader.patch
+          if-no-files-found: error
